@@ -4,6 +4,8 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
+from app.modules import 对端半截回滚 as 半截
+
 
 class 桥纽异常(Exception):
     pass
@@ -71,11 +73,12 @@ CREATE TABLE IF NOT EXISTS 空桩 (
 );
 """
     )
+    半截.初始化(c)
 
 
 def 演示清台(c) -> dict:
     初始化(c)
-    for t in ("拆缆账", "通断试", "挂缆单", "桥盘台", "对端口", "网域袋"):
+    for t in ("拆缆账", "通断试", "挂缆单", "桥盘台", "对端附着", "成对票", "对端口", "网域袋"):
         c.execute(f"DELETE FROM {t}")
     ts = 现在()
     c.execute(
@@ -91,10 +94,12 @@ def 演示清台(c) -> dict:
 
 
 def 总览(c) -> dict:
+    # 活对只认对端口侧一条权威口径，半截残端永不加减进活对。
     return {
         "域数": c.execute("SELECT COUNT(*) FROM 网域袋").fetchone()[0],
         "对数": c.execute("SELECT COUNT(*) FROM 对端口").fetchone()[0],
-        "活对": c.execute("SELECT COUNT(*) FROM 对端口 WHERE 态='活'").fetchone()[0],
+        "活对": 半截.活对数(c),
+        "半截对": 半截.半截对数(c),
         "桥数": c.execute("SELECT COUNT(*) FROM 桥盘台").fetchone()[0],
         "挂缆数": c.execute("SELECT COUNT(*) FROM 挂缆单 WHERE 态!='卸'").fetchone()[0],
         "忙缆": c.execute("SELECT COUNT(*) FROM 挂缆单 WHERE 态='忙'").fetchone()[0],
@@ -104,22 +109,34 @@ def 总览(c) -> dict:
 
 
 def 演示成对(c) -> dict:
-    甲 = c.execute("SELECT * FROM 网域袋 WHERE 域号='域甲'").fetchone()
-    乙 = c.execute("SELECT * FROM 网域袋 WHERE 域号='域乙'").fetchone()
-    if not 甲 or not 乙:
-        raise 桥纽异常("请先演示清台")
-    if 甲["态"] != "活" or 乙["态"] != "活":
-        raise 桥纽异常("网域非活不可成对")
-    ts = 现在()
-    对号 = 新号("对")
-    甲端 = f"veth-{对号[-6:]}-a"
-    乙端 = f"veth-{对号[-6:]}-b"
-    c.execute(
-        "INSERT INTO 对端口(对号,甲端,乙端,甲域,乙域,态,成对时) VALUES(?,?,?,?,?,?,?)",
-        (对号, 甲端, 乙端, "域甲", "域乙", "活", ts),
-    )
-    c.commit()
-    return {"对号": 对号, "甲端": 甲端, "乙端": 乙端, "总览": 总览(c)}
+    """演示成对走幂等键：连点两次第二次回幂等，不冒充同域相抢。"""
+    try:
+        r = 半截.成对(c, "域甲", "域乙", 密钥="成对|演示|域甲|域乙")
+    except 半截.半截异常 as e:
+        raise 桥纽异常(str(e)) from e
+    if not r["ok"]:
+        raise 桥纽异常(r["错码"])
+    return {"对号": r["对号"], "甲端": r["甲端"], "乙端": r["乙端"], "总览": 总览(c)}
+
+
+def 对端成对(
+    c,
+    甲域: str = "域甲",
+    乙域: str = "域乙",
+    甲端: str = "",
+    乙端: str = "",
+    密钥: str = "",
+    故障: str = "",
+    持锁秒: float = 0.0,
+) -> dict:
+    try:
+        r = 半截.成对(
+            c, 甲域, 乙域, 甲端, 乙端, 密钥 or None, 故障 or None, 持锁秒
+        )
+    except 半截.半截异常 as e:
+        raise 桥纽异常(str(e)) from e
+    r["总览"] = 总览(c)
+    return r
 
 
 def 演示建桥(c, 域号: str = "域甲") -> dict:
@@ -138,6 +155,16 @@ def 演示建桥(c, 域号: str = "域甲") -> dict:
     return {"桥号": 桥号, "总览": 总览(c)}
 
 
+def _活对(c, 甲域: str = "", 乙域: str = ""):
+    """活对判定只走 半截.视图()，残端不参与挂缆/试通选口。"""
+    活 = [v for v in 半截.视图(c) if v["活"]]
+    if 甲域:
+        活 = [v for v in 活 if v["甲域"] == 甲域 or v["乙域"] == 甲域]
+    if 乙域:
+        活 = [v for v in 活 if v["乙域"] == 乙域 or v["甲域"] == 乙域]
+    return 活
+
+
 def 挂缆入桥(c, 桥号: str = "", 口名: str = "") -> dict:
     if not 桥号:
         桥 = c.execute("SELECT * FROM 桥盘台 WHERE 态='开' ORDER BY 建时 DESC LIMIT 1").fetchone()
@@ -148,22 +175,20 @@ def 挂缆入桥(c, 桥号: str = "", 口名: str = "") -> dict:
     if 桥["态"] != "开":
         raise 桥纽异常("封印桥不可挂缆")
     if not 口名:
-        对 = c.execute(
-            "SELECT * FROM 对端口 WHERE 甲域=? AND 态='活' ORDER BY 成对时 DESC LIMIT 1",
-            (桥["所属域"],),
-        ).fetchone()
-        if not 对:
+        候 = _活对(c, 桥["所属域"])
+        if not 候:
             raise 桥纽异常("无对端可挂")
+        对 = sorted(候, key=lambda v: v["成对时"])[-1]
         口名 = 对["甲端"]
         域号 = 对["甲域"]
     else:
-        对 = c.execute(
-            "SELECT * FROM 对端口 WHERE (甲端=? OR 乙端=?) AND 态='活'",
-            (口名, 口名),
-        ).fetchone()
+        对 = next(
+            (v for v in 半截.视图(c) if v["活"] and 口名 in (v["甲端"], v["乙端"])),
+            None,
+        )
         if not 对:
             raise 桥纽异常("口名不在活对端上")
-        域号 = 对["甲域"] if 对["甲端"] == 口名 else 对["乙域"]
+        域号 = 对["甲域"] if 口名 == 对["甲端"] else 对["乙域"]
         if 域号 != 桥["所属域"]:
             raise 桥纽异常("跨域串挂禁")
     已 = c.execute(
@@ -219,11 +244,10 @@ def 强拆挂缆(c, 缆号: str) -> dict:
 
 def 通断一试(c, 源口: str = "", 目标口: str = "") -> dict:
     if not 源口 or not 目标口:
-        对 = c.execute(
-            "SELECT * FROM 对端口 WHERE 态='活' ORDER BY 成对时 DESC LIMIT 1"
-        ).fetchone()
-        if not 对:
+        活 = _活对(c)
+        if not 活:
             raise 桥纽异常("无活对端")
+        对 = sorted(活, key=lambda v: v["成对时"])[-1]
         源口, 目标口 = 对["甲端"], 对["乙端"]
     源挂 = c.execute(
         "SELECT * FROM 挂缆单 WHERE 口名=? AND 态!='卸'", (源口,)
@@ -240,24 +264,63 @@ def 通断一试(c, 源口: str = "", 目标口: str = "") -> dict:
 
 def 桥纽核(c) -> dict:
     问题 = []
-    for 对 in c.execute("SELECT * FROM 对端口 WHERE 态='活'").fetchall():
+    对端核 = []
+    活数 = 0
+    for 对 in 半截.视图(c):
+        点名 = 半截.点名(对)
+        对端核.append(
+            {
+                "对号": 对["对号"],
+                "甲端": 对["甲端"],
+                "甲端有无": 对["甲端有无"],
+                "乙端": 对["乙端"],
+                "乙端有无": 对["乙端有无"],
+                "甲域": 对["甲域"],
+                "乙域": 对["乙域"],
+                "活": 对["活"],
+                "错码": 对["错码"],
+                "点名": 点名,
+            }
+        )
+        if 对["活"]:
+            活数 += 1
+        if 点名:
+            问题.append(点名)
         for 域 in (对["甲域"], 对["乙域"]):
             if not c.execute("SELECT 1 FROM 网域袋 WHERE 域号=?", (域,)).fetchone():
                 问题.append(f"对{对['对号']}缺域{域}")
+        # 两端与两域附着同票齐；票权只认对端口侧，附着不对票即报。
+        if 对["活"]:
+            附着 = 半截.附着数(c, 对["对号"])
+            if 附着 != 2:
+                问题.append(f"对{对['对号']}附着{附着}票不足")
+            票 = c.execute(
+                "SELECT * FROM 成对票 WHERE 对号=?", (对["对号"],)
+            ).fetchone()
+            if not 票:
+                问题.append(f"对{对['对号']}缺成对票")
+            elif 票["票权"] != "对端口":
+                问题.append(f"对{对['对号']}票权分歧")
     for 缆 in c.execute("SELECT * FROM 挂缆单 WHERE 态!='卸'").fetchall():
         桥 = c.execute("SELECT * FROM 桥盘台 WHERE 桥号=?", (缆["桥号"],)).fetchone()
         if not 桥:
             问题.append(f"缆{缆['缆号']}缺桥")
         elif 桥["所属域"] != 缆["域号"]:
             问题.append(f"缆{缆['缆号']}域桥不一致")
-        对 = c.execute(
-            "SELECT 1 FROM 对端口 WHERE (甲端=? OR 乙端=?) AND 态='活'",
-            (缆["口名"], 缆["口名"]),
-        ).fetchone()
+        对 = next(
+            (
+                v
+                for v in 半截.视图(c)
+                if v["活"] and 缆["口名"] in (v["甲端"], v["乙端"])
+            ),
+            None,
+        )
         if not 对:
             问题.append(f"缆{缆['缆号']}口不在活对")
     return {
         "核对位": "通过" if not 问题 else "漂移",
         "问题": 问题,
+        "活对数": 活数,
+        "对端核": 对端核,
         "总览": 总览(c),
     }

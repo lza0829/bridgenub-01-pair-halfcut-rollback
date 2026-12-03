@@ -1,8 +1,8 @@
 from app.db import 连接
 from app.modules import 桥纽栈
+from app.modules import 对端半截回滚 as 半截
 
 空桩说明 = {
-    "对端半截回滚": "空桩待实装",
     "桥代见证钉": "空桩待实装",
     "双挂互斥闸": "空桩待实装",
     "拆桥封印写": "空桩待实装",
@@ -23,21 +23,34 @@ from app.modules import 桥纽栈
     "对端忙点切": "空桩待实装",
     "桥清单封印": "空桩待实装",
     "挂后再对端闸": "空桩待实装",
-    "口掩码继承": "空桩待实装"
+    "口掩码继承": "空桩待实装",
+}
+
+已实装说明 = {
+    "对端半截回滚": "实装：成对四票齐 / 半截整票退回 / 清残收口",
 }
 
 def 初始化库() -> None:
     c = 连接()
     try:
         桥纽栈.初始化(c)
+        半截.初始化(c)
         for 名, 说明 in 空桩说明.items():
             c.execute(
                 "INSERT OR IGNORE INTO 空桩(名,说明,态) VALUES(?,?,?)",
                 (名, 说明, "空"),
             )
+        for 名, 说明 in 已实装说明.items():
+            c.execute(
+                "INSERT INTO 空桩(名,说明,态) VALUES(?,?,?) "
+                "ON CONFLICT(名) DO UPDATE SET 说明=excluded.说明,态='实'",
+                (名, 说明, "实"),
+            )
         if c.execute("SELECT COUNT(*) FROM 网域袋").fetchone()[0] == 0:
             桥纽栈.演示清台(c)
         else:
             c.commit()
+        # 拉起收口：老的伪活半截行降级，活对数不把残端画成活对。
+        半截.收口(c)
     finally:
         c.close()
